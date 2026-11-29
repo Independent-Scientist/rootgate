@@ -362,6 +362,22 @@ deploy/target-setup.sh   target side: key, ssh config, autossh units
 deploy/Caddyfile         Caddy alternative to nginx
 deploy/nginx-rootgate.conf  reference vhost for manual nginx
 test-rootgate.sh         unprivileged test suite
+assets/bitcoin-donation.svg  donation QR code (BIP21 URI)
 ```
+
+## Buy me some tokens!
+
+If rootgate saved you from handing an agent a password — or from an `rm -rf` you
+did not read first — here is a Bitcoin address. Scan it or copy it, whichever
+suits you:
+
+![Bitcoin donation QR code for bc1qavtv0vuwplmuty56prpf7as8j55rxh0kflz98a](assets/bitcoin-donation.svg)
+
+```
+bc1qavtv0vuwplmuty56prpf7as8j55rxh0kflz98a
+```
+
+Entirely optional. A reproducible bug report or a hole in the threat model is
+worth more than coins — that is what keeps the gate worth trusting.
 
 MIT.
