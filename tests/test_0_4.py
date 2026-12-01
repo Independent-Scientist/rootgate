@@ -512,5 +512,55 @@ class ConsoleChannelTests(unittest.TestCase):
             p.wait(timeout=5)
 
 
+class ExpiryTests(unittest.TestCase):
+    """An untouched request past its TTL is expired, not pending."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rg04-exp-")
+        cfg = {"socket": os.path.join(self.tmp, "s.sock"), "state": self.tmp,
+               "log": os.path.join(self.tmp, "a.log"),
+               "secrets": os.path.join(self.tmp, "sec"),
+               "notify": "file", "notify_file": os.path.join(self.tmp, "n.jsonl"),
+               "http_port": "0", "ttl": "1", "min_interval": "0", "max_pending": "1"}
+        self.cfg_path = os.path.join(self.tmp, "config.json")
+        with open(self.cfg_path, "w") as fh:
+            json.dump(cfg, fh)
+        self.env = dict(os.environ, ROOTGATE_CONFIG=self.cfg_path)
+        self.proc = subprocess.Popen([RG, "serve"], env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        for _ in range(80):
+            if self.rg("list").returncode == 0:
+                break
+            time.sleep(0.1)
+        self.script = os.path.join(self.tmp, "p.sh")
+        with open(self.script, "w") as fh:
+            fh.write("#!/bin/bash\nid -un\n")
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
+
+    def rg(self, *args):
+        return subprocess.run([RG, *args], env=self.env, capture_output=True, text=True)
+
+    def submit(self):
+        out = self.rg("submit", self.script, "--desc", "expiry", "--name", "t")
+        m = re.search(r"submitted (\S+)", out.stdout)
+        self.assertIsNotNone(m, out.stdout + out.stderr)
+        return m.group(1)
+
+    def test_expired_request_unblocks_and_reads_as_expired(self):
+        first = self.submit()
+        time.sleep(2)
+        self.assertIn("expired", self.rg("status", first).stdout)
+        second = self.submit()                      # max_pending 1, but the first is dead
+        self.assertNotEqual(first, second)
+        # wait on the dead one returns at once rather than pinning for the timeout
+        t0 = time.time()
+        out = self.rg("wait", first, "--timeout", "30")
+        self.assertLess(time.time() - t0, 5, "wait blocked on an expired request")
+        self.assertIn("expired", out.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

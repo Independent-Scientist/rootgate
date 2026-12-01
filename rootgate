@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 DEFAULTS = {
     "socket": "/run/rootgate/rootgate.sock",
     "state": "/var/lib/rootgate",
@@ -694,7 +694,8 @@ class Handler(socketserver.StreamRequestHandler):
                 meta = read_meta(cfg, rid)
                 if not meta:
                     return {"ok": False, "error": "no such request"}
-                if meta["state"] in ("done", "failed", "denied", "expired", "refused", "cancelled"):
+                if effective_state(meta) in ("done", "failed", "denied", "expired",
+                                             "refused", "cancelled"):
                     return {"ok": True, "meta": public_meta(cfg, meta)}
                 time.sleep(0.5)
             meta = read_meta(cfg, rid)
@@ -709,12 +710,25 @@ class Handler(socketserver.StreamRequestHandler):
         if len(raw) > 256 * 1024:
             return {"ok": False, "error": "payload too large"}
 
-        # rate limits, so one run-away agent cannot flood a human with prompts
-        pend = [m for m in self.all_metas(cfg)
+        # rate limits, so one run-away agent cannot flood a human with prompts.
+        # Expired requests are swept first: an untouched request past its TTL is
+        # not "pending" in any sense the human can act on, and counting it blocks
+        # the next submission with "too many pending" while list shows nothing
+        # new to approve.
+        metas = self.all_metas(cfg)
+        now_ = now()
+        for m in metas:
+            if m["state"] == "pending" and int(m.get("expires", 0)) < now_:
+                m["state"] = "expired"
+                try:
+                    write_meta(cfg, m["id"], m)
+                except OSError:
+                    pass
+        pend = [m for m in metas
                 if m["state"] == "pending" and m["submitter"]["uid"] == uid]
         if len(pend) >= int(cfg["max_pending"]):
             return {"ok": False, "error": "too many pending requests for this uid"}
-        recent = [m for m in self.all_metas(cfg) if m["submitter"]["uid"] == uid]
+        recent = [m for m in metas if m["submitter"]["uid"] == uid]
         if recent:
             last = max(m["created"] for m in recent)
             if now() - last < int(cfg["min_interval"]):
@@ -821,9 +835,17 @@ class Handler(socketserver.StreamRequestHandler):
         return info
 
 
+def effective_state(meta):
+    """A pending request past its TTL is expired even if nobody touched it."""
+    if meta.get("state") == "pending" and int(meta.get("expires", 0)) < now():
+        return "expired"
+    return meta.get("state")
+
+
 def public_meta(cfg, meta):
     m = dict(meta)
     m.pop("token_sha256", None)          # never leaves the daemon
+    m["state"] = effective_state(m)
     m["payload"] = os.path.join(req_dir(cfg, meta["id"]), "payload.sh")
     return m
 
