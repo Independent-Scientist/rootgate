@@ -458,5 +458,59 @@ class PageTests(Base):
         self.assertEqual(self.run_rg("list").returncode, 0)
 
 
+class ConsoleChannelTests(unittest.TestCase):
+    """The console text must be safe to write into a world-readable log."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("rgmod_under_test", RG)
+        spec = importlib.util.spec_from_loader("rgmod_under_test", loader)
+        cls.rg = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.rg)
+
+    def meta(self):
+        return {"id": "20261201-000000-deadbeef", "agent": "tester",
+                "desc": "do a thing", "sha256": "a" * 64,
+                "submitter": {"uid": 1000}}
+
+    def test_console_notice_carries_no_token(self):
+        txt = self.rg.console_notice({"ttl": "600"}, self.meta()["id"], self.meta())
+        self.assertNotIn("t=", txt)
+        self.assertNotIn("http", txt)
+        self.assertIn("rootgate approve", txt)
+        self.assertIn("ROOT", txt.splitlines()[0])
+
+    def test_status_tells_a_pending_human_what_to_do(self):
+        tmp = tempfile.mkdtemp(prefix="rg04-status-")
+        cfg = {"socket": os.path.join(tmp, "s.sock"), "state": tmp,
+               "log": os.path.join(tmp, "a.log"), "secrets": os.path.join(tmp, "sec"),
+               "notify": "file", "notify_file": os.path.join(tmp, "n.jsonl"),
+               "http_port": "0", "ttl": "600", "min_interval": "0", "max_pending": "5"}
+        with open(os.path.join(tmp, "config.json"), "w") as fh:
+            json.dump(cfg, fh)
+        env = dict(os.environ, ROOTGATE_CONFIG=os.path.join(tmp, "config.json"))
+        p = subprocess.Popen([RG, "serve"], env=env, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.STDOUT)
+        try:
+            for _ in range(80):
+                if subprocess.run([RG, "list"], env=env, capture_output=True).returncode == 0:
+                    break
+                time.sleep(0.1)
+            script = os.path.join(tmp, "p.sh")
+            with open(script, "w") as fh:
+                fh.write("#!/bin/bash\nid -un\n")
+            out = subprocess.run([RG, "submit", script, "--desc", "x", "--name", "t"],
+                                 env=env, capture_output=True, text=True).stdout
+            rid = re.search(r"submitted (\S+)", out).group(1)
+            st = subprocess.run([RG, "status", rid], env=env,
+                                capture_output=True, text=True).stdout
+            self.assertIn("sudo rootgate approve", st)
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

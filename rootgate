@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 DEFAULTS = {
     "socket": "/run/rootgate/rootgate.sock",
     "state": "/var/lib/rootgate",
@@ -263,6 +263,18 @@ def approval_keyboard(meta, second_stage=False):
     ]]}
 
 
+def console_notice(cfg, rid, meta):
+    """The console/`logger` text. No token: the journal is readable by the user
+    who submitted the request, so a token here would enable self-approval."""
+    return (f"rootgate: approval needed — this runs as ROOT on {socket.gethostname()}\n"
+            f"  id      {rid}\n"
+            f"  from    {meta['agent']} (uid {meta['submitter']['uid']})\n"
+            f"  what    {meta['desc']}\n"
+            f"  sha256  {meta['sha256']}\n"
+            f"  expires in {int(cfg['ttl'])}s\n"
+            f"  approve sudo rootgate approve {rid}\n")
+
+
 def notify(cfg, rid, meta, token):
     base = cfg["public_base"] or f"http://127.0.0.1:{cfg['http_port']}"
     # The page reads the request id from the path and the secret from the
@@ -275,7 +287,11 @@ def notify(cfg, rid, meta, token):
             f"  sha256  {meta['sha256']}\n"
             f"  expires in {int(cfg['ttl'])}s\n")
     if cfg["notify"] == "console":
-        msg = head + f"  open    {url}\n"
+        # No token here, deliberately. /dev/console and the journal are readable
+        # by the login user, so a URL carrying the token would let the very
+        # process that submitted the request approve it -- the hole the whole
+        # design exists to close. Root presence at the console is the factor.
+        msg = console_notice(cfg, rid, meta)
         try:
             with open("/dev/console", "w") as fh:
                 fh.write("\n" + msg + "\n")
@@ -1113,6 +1129,10 @@ def cmd_status(args, cfg):
               "expires", "error", "decided_by"):
         if k in m:
             print(f"{k:10} {m[k]}")
+    if m.get("state") == "pending":
+        # The status output is where a stuck human looks; say what unblocks it.
+        print(f"{'approve':10} sudo rootgate approve {m['id']}   "
+              "(or use the card in the approval channel)")
     return 0
 
 

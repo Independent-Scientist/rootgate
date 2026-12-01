@@ -65,6 +65,27 @@ Approval has to reach a human somewhere, and every route has a keeper:
 
 ## Advisories
 
+### 2026-12-01 — approval token in the journal (console channel, ≤ 0.4.2)
+
+**Fixed in 0.4.3.** Found while a human could not approve a pending request on a
+`notify: console` host, and the agent could.
+
+The console backend built the same approval URL as the page backends — id in the
+path, live token in the fragment — and wrote it to `/dev/console` and to syslog
+via `logger`. Both are readable by the login user, so any process running as that
+user, including the agent that submitted the request, could read the token and
+POST `/api/decide` to approve its own payload. That is the one invariant this
+project claims.
+
+Impact is limited to installs using `notify: console`. `telegram` and `ntfy`
+carry the token on a channel by design; the `file` backend already refuses a
+group/other-readable target.
+
+Fixed by removing the URL from the console text entirely: it now ends with
+`approve sudo rootgate approve <id>`, and root presence is the factor. `status`
+for a pending request also prints that command now, which is what a stuck human
+looks for.
+
 ### 2026-11-26 — local privilege escalation via unvalidated request id (≤ 0.2.0)
 
 **Fixed in 0.3.0.** Found in an internal audit, not exploited in the wild.
