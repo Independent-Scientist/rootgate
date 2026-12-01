@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 DEFAULTS = {
     "socket": "/run/rootgate/rootgate.sock",
     "state": "/var/lib/rootgate",
@@ -1537,22 +1537,27 @@ def cmd_doctor(args, cfg):
     print(f"\n  channel {cfg['notify']}")
     if cfg["notify"] == "telegram":
         poll = str(cfg.get("telegram_poll", "0")) not in ("0", "false", "")
-        if secrets_readable and not sec.get("TELEGRAM_CHAT_ID"):
-            say("FAIL", "TELEGRAM_CHAT_ID is not set - no request can be delivered")
-        if poll:
-            try:
-                me = telegram_api(cfg, "getMe", {}, timeout=10).get("result", {})
-                say("OK", f"bot @{me.get('username')}")
-                hook = telegram_api(cfg, "getWebhookInfo", {}, timeout=10).get("result", {})
-                say("FAIL" if hook.get("url") else "OK",
-                    "webhook: " + (hook.get("url") or "none (polling works)"))
-            except TelegramError as exc:
-                say("FAIL", f"telegram: {exc}")
+        if not secrets_readable:
+            # getMe needs the token, and the token is root-only: without it,
+            # checking the bot would be a crash, not a diagnosis.
+            say("WARN", "bot checks skipped (secrets are root-only; sudo rootgate doctor)")
         else:
-            where = "the page" if cfg["public_base"] else "a root shell"
-            say("WARN", f"telegram_poll=0: no inline buttons; approval needs {where}")
-        if sec.get("TELEGRAM_USER_IDS"):
-            say("OK", "approvers: " + sec["TELEGRAM_USER_IDS"])
+            if not sec.get("TELEGRAM_CHAT_ID"):
+                say("FAIL", "TELEGRAM_CHAT_ID is not set - no request can be delivered")
+            if poll:
+                try:
+                    me = telegram_api(cfg, "getMe", {}, timeout=10).get("result", {})
+                    say("OK", f"bot @{me.get('username')}")
+                    hook = telegram_api(cfg, "getWebhookInfo", {}, timeout=10).get("result", {})
+                    say("FAIL" if hook.get("url") else "OK",
+                        "webhook: " + (hook.get("url") or "none (polling works)"))
+                except TelegramError as exc:
+                    say("FAIL", f"telegram: {exc}")
+            else:
+                where = "the page" if cfg["public_base"] else "a root shell"
+                say("WARN", f"telegram_poll=0: no inline buttons; approval needs {where}")
+            if sec.get("TELEGRAM_USER_IDS"):
+                say("OK", "approvers: " + sec["TELEGRAM_USER_IDS"])
         if not cfg["public_base"] and _systemctl("--user", "is-enabled",
                                                  "rootgate-tunnel.service").stdout.strip() == "enabled":
             say("WARN", "the page tunnel unit is enabled but public_base is empty")

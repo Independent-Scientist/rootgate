@@ -433,6 +433,14 @@ class CardTests(Base):
         self.assertRegex(caption, r"\(sha256 above\)$")   # not cut mid-entity
         self.assertEqual(len(self.tg.called("sendMessage")), 0, "oversized HTML message sent")
 
+    def test_doctor_without_secret_access_does_not_crash(self):
+        # A non-root doctor cannot read the token; it must say so, not traceback.
+        self.start()
+        os.chmod(self.secrets, 0o000)
+        r = self.run_rg("doctor")
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("bot checks skipped", r.stdout)
+
     def test_doctor_reports_the_install(self):
         self.start()
         r = self.run_rg("doctor")
