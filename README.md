@@ -4,7 +4,7 @@
 
 [![release](https://img.shields.io/github/v/release/Independent-Scientist/rootgate?label=release)](https://github.com/Independent-Scientist/rootgate/releases)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-16%20passing-brightgreen)](test-rootgate.sh)
+[![tests](https://img.shields.io/badge/tests-43%20passing-brightgreen)](test-rootgate.sh)
 [![python](https://img.shields.io/badge/python-3.11%2B-blue)](rootgate)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20server-purple)](rootgate-mcp)
 
@@ -76,12 +76,13 @@ Honest labelling, because "it works" is not uniform across these:
 | area | status |
 |---|---|
 | `notify: telegram` — message delivery, link button, approval round trip | **tested end to end** against the live Bot API |
-| approval page over TLS (nginx + reverse tunnel + cert) | tested end to end; a submitted command ran as root from a phone approval (now optional; `extras/public-page/`) |
+| approval page over TLS | tested end to end in 0.3.x — a submitted command ran as root from a phone approval; the code path remains, `extras/public-page/` |
 | `notify: console` | exercised on a real host — the prompt lands in the journal and `sudo rootgate approve` works |
 | `notify: ntfy` | **untested.** Same code path as telegram, never run against a live topic |
 | inline buttons, payload-in-card, two-tap for attachments, chat/user allowlist, 409 handling | **tested against a stubbed Bot API** (17 checks: card bytes and escaping, wrong chat, wrong user in a group, one-tap vs two-tap, withheld payload, conflict, setup state machine) **and once live**: a card approved from a phone on a dedicated bot produced `decided_by telegram` and a log saying `root` |
 | `rootgate setup` | state machine tested unprivileged (bad token, webhook set, no message, private chat, group chat) and run for real on books: token, `/start`, chat id, config, restart, test card |
 | CLI, MCP server, hash pinning, single use, TTL, rate limits | 22 unprivileged tests, run on every change |
+| the chat card, the button path, the console text, request expiry | 21 more (`test-0.4.sh`, local Bot API stub) |
 | running on a second, unrelated host | tested: installed on a second machine and executed a root command after approval (`decided_by root`, log `root`) |
 | multi-user hosts (`socket_mode: 0660` + a group) | **untested.** The default `0666` socket is what has been used |
 
@@ -249,24 +250,15 @@ default. The page exists for people who want a URL in a browser (no Telegram
 account, or a bigger view of a long payload), and it needs a reachable address,
 which is the one thing that costs infrastructure.
 
-Full runbook: **`extras/public-page/vps.md`**. Two scripts do the work on any host:
-
-```
-sudo ./extras/public-page/vps-provision.sh approve.example.com 2224   # on the VPS: nginx, cert, ufw, relay
-./extras/public-page/target-setup.sh <user>@<vps> approve.example.com 2224   # on the target: key, tunnels
-```
-
 Set `http_port: 8733` (the page binds loopback only) and `public_base` to the
-public URL. The daemon never runs on the VPS — the VPS is a front door that
-terminates TLS and forwards to a reverse tunnel the target opens outward.
-Nothing is exposed inbound on the target. The token rides in the URL fragment and
-is sent as a header, so it never appears in a request line, a proxy log, or a
-`Referer`.
+address your phone opens. Put your own TLS in front — `extras/public-page/`
+carries a working nginx vhost and a Caddyfile with the headers and body limits
+already set — and use any transport you like to reach it: a tunnel, WireGuard,
+Tailscale, an ssh `-L`. The daemon never leaves the host.
 
-Prefer no third party at all? Use WireGuard/Tailscale between phone and target
-and point `public_base` at the private address. Either way, the page and the chat
-card differ on one axis worth naming: the page keeps the payload on infrastructure
-you control, Telegram keeps a copy in its cloud. Choose accordingly.
+The page and the chat card differ on one axis worth naming: the page keeps the
+payload on infrastructure you control, Telegram keeps a copy in its cloud.
+Choose accordingly. Details: `extras/public-page/README.md`.
 
 ## Operations
 
@@ -316,9 +308,10 @@ tampered payload refused **and not executed**, expiry, rate limiting.
 escaped bytes, `desc` markup cannot inject HTML, a fully-shown payload needs one
 tap, an attached payload needs two, a press from another chat or another user in
 a group is refused, `telegram_show_payload: 0` withholds the bytes, HTTP 409
-stops the poll loop loudly, `http_port: 0` binds nothing, and the whole setup
-state machine (bad token, webhook set, no message arriving, private and group
-chat discovery, secrets written 0600).
+stops the poll loop loudly, `http_port: 0` binds nothing, the console text carries
+no token, a stale request reads and counts as expired, and the whole setup state
+machine (bad token, webhook set, no message arriving, private and group chat
+discovery, secrets written 0600).
 
 ## FAQ
 
@@ -392,9 +385,9 @@ Telegram, end to end; `console` on real hosts; `ntfy` is code-only so far. The
 ### Do I need a VPS?
 
 No. The default path — Telegram buttons — needs no page, no tunnel and no open
-port. A root shell needs nothing at all. A VPS is only for the optional browser
-page, and even then it is a front door: the daemon never runs there. See
-`extras/public-page/vps.md`.
+port. A root shell needs nothing at all. A remote host is only for the optional
+browser page, and even then it is a front door: the daemon never runs there. See
+`extras/public-page/README.md`.
 
 ### Does it work on macOS or the BSDs?
 
@@ -414,10 +407,9 @@ skill/SKILL.md           how an agent should request privilege
 tools/integrate-hermes.sh             MCP + skill wiring for a Hermes install
 tools/audit-privilege-paths.sh        find root-equivalent paths on a host
 tools/remove-container-escalation.sh  remove container-group escalation
-extras/public-page/vps.md            optional browser page: deployment runbook
-extras/public-page/vps-provision.sh  VPS side: nginx, cert, ufw, optional relay
-extras/public-page/target-setup.sh   target side: key, ssh config, autossh units
-extras/public-page/Caddyfile         Caddy alternative to nginx
+extras/public-page/README.md         optional browser page: when it is worth it
+extras/public-page/nginx-rootgate.conf   reference nginx vhost (TLS, headers, limits)
+extras/public-page/Caddyfile         the same in Caddy
 test-rootgate.sh         unprivileged test suite (protocol, state machine)
 test-0.4.sh              Telegram path against a local stub of the Bot API
 docs/rfc-001-telegram-first.md  why the VPS left the default path

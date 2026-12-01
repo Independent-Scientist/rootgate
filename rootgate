@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 DEFAULTS = {
     "socket": "/run/rootgate/rootgate.sock",
     "state": "/var/lib/rootgate",
@@ -1600,9 +1600,6 @@ def cmd_doctor(args, cfg):
                 say("WARN", f"telegram_poll=0: no inline buttons; approval needs {where}")
             if sec.get("TELEGRAM_USER_IDS"):
                 say("OK", "approvers: " + sec["TELEGRAM_USER_IDS"])
-        if not cfg["public_base"] and _systemctl("--user", "is-enabled",
-                                                 "rootgate-tunnel.service").stdout.strip() == "enabled":
-            say("WARN", "the page tunnel unit is enabled but public_base is empty")
 
     try:
         reqs = call(cfg, {"op": "list"}).get("requests", [])
