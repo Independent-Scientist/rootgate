@@ -1,4 +1,9 @@
-# Deploying on your own VPS
+# Deploying the optional approval page on your own VPS
+
+**You probably do not need this.** The default Telegram buttons approve from a
+phone with no server, no certificate and no open port. This page exists for
+people who want a URL in a browser instead — and it is the only path that needs
+a machine you own on the internet.
 
 The daemon runs on the machine that needs privilege. The VPS is only the front
 door, so a phone can reach the approval page:
@@ -34,7 +39,7 @@ dig +short approve.example.com
 ## Step 2 — provision the VPS
 
 ```
-scp deploy/vps-provision.sh root@<your-vps>:/root/
+scp extras/public-page/vps-provision.sh root@<your-vps>:/root/
 ssh root@<your-vps> 'bash /root/vps-provision.sh approve.example.com 2224'
 ```
 
@@ -46,7 +51,7 @@ relay for the target, bridged to `127.0.0.1:2225` where the tunnel terminates.
 ## Step 3 — wire the target
 
 ```
-./deploy/target-setup.sh <user>@<your-vps> approve.example.com 2224
+./extras/public-page/target-setup.sh <user>@<your-vps> approve.example.com 2224
 ```
 
 Run it as the user that runs rootgate, **not** with sudo. It creates a dedicated
@@ -114,8 +119,8 @@ the payload, approve, and confirm the log says `root`.
 ## Files
 
 ```
-deploy/vps-provision.sh   VPS-side setup (root): nginx, cert, ufw, optional relay
-deploy/target-setup.sh    target-side setup (user): key, ssh config, autossh units
-deploy/Caddyfile          alternative to nginx, if you prefer Caddy
-deploy/nginx-rootgate.conf reference vhost if you configure nginx by hand
+extras/public-page/vps-provision.sh   VPS-side setup (root): nginx, cert, ufw, optional relay
+extras/public-page/target-setup.sh    target-side setup (user): key, ssh config, autossh units
+extras/public-page/Caddyfile          alternative to nginx, if you prefer Caddy
+extras/public-page/nginx-rootgate.conf reference vhost if you configure nginx by hand
 ```

@@ -30,12 +30,38 @@ What it does **not** claim:
 - it does not defend against a local root, or against root-equivalent groups
   (`docker`, `libvirt`, `disk`) — see `tools/audit-privilege-paths.sh`;
 - it does not defend against a human who approves a payload without reading it;
-  the approval page is the control, and it is a human control;
+  the approval card is the control, and it is a human control;
 - it does not sandbox the payload. Approved code runs as root, unconfined, by
   design;
 - the default socket is `0666` so that any local user may *ask*. On a host with
   several untrusted users, set `socket_mode` to `0660` and give the socket a
   group — and note that multi-user mode is currently untested (see README).
+
+## The approval transport is part of the threat model
+
+Approval has to reach a human somewhere, and every route has a keeper:
+
+- **Telegram (default).** The bot token lives in `/etc/rootgate/secrets` (0600
+  root) and the daemon polls outbound only, so the target has no public
+  listener. But the *content* of the card — description, payload text, decision
+  — is stored by Telegram, in both parties' chat history and in their backups.
+  A payload containing a token or an internal hostname therefore leaves the
+  machine. `telegram_show_payload: 0` keeps the bytes local and requires
+  `sudo rootgate approve`; the optional page keeps them on infrastructure you
+  control. Choose with that in mind, and do not describe the chat path as
+  private.
+- **One bot, one reader.** Telegram delivers a bot's updates to a single
+  `getUpdates` consumer. A bot shared with an agent gateway lets either side
+  consume the other's updates; the daemon treats the resulting HTTP 409 as fatal
+  for polling rather than retrying into a silent no-op. Use one bot per host.
+- **Groups.** A chat id names a chat, not a person. In a group, a matching chat id
+  would let *any member* approve root, so the daemon requires
+  `TELEGRAM_USER_IDS` and checks the presser; without it, `setup` records the
+  first sender as the only approver.
+- **The optional page.** Loopback-bound; the token is in the URL fragment and
+  sent as a header, so a proxy log never sees it. TLS terminates on a machine you
+  run, which is both the benefit (you keep the bytes) and the cost (one more
+  system to patch).
 
 ## Advisories
 

@@ -42,7 +42,13 @@ cat <<EOF
   1. In the running Hermes session, type:  /reload-mcp
      (toolsets are fixed when a session starts; a new session also works)
   2. Configure the approval channel on this host:
-       sudo \$EDITOR /etc/rootgate/config.json     # notify: console | telegram | ntfy
+       sudo rootgate setup
+     It reads the bot token at a hidden prompt (create the bot in @BotFather),
+     discovers the chat id from your first message, restarts the unit and proves
+     the round trip by running \`id -un\` as root. Prefer a local shell?
+       sudo rootgate setup --channel console
+     Manual config still works:
+       sudo \$EDITOR /etc/rootgate/config.json     # notify: telegram | console | ntfy
        sudo \$EDITOR /etc/rootgate/secrets         # bot token / chat id, 0600 root
        sudo systemctl restart rootgate
 

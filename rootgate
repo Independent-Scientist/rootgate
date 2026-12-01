@@ -9,8 +9,10 @@
 # SPDX-License-Identifier: MIT
 import argparse
 import base64
+import getpass
 import hashlib
 import hmac
+import html
 import http.server
 import re
 import json
@@ -24,29 +26,37 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULTS = {
     "socket": "/run/rootgate/rootgate.sock",
     "state": "/var/lib/rootgate",
     "log": "/var/log/rootgate.log",
     "secrets": "/etc/rootgate/secrets",
-    "http_port": "8733",
-    "public_base": "",          # e.g. https://abc.ngrok-free.app
+    "http_port": "0",            # 0 = no page at all; the default is chat-only
+    "public_base": "",          # e.g. https://abc.ngrok-free.app (page only)
     "ttl": "600",
-    "notify": "console",        # console | file | ntfy
+    "notify": "console",        # console | file | ntfy | telegram
     "notify_file": "",          # for notify=file (test harness)
     "ntfy_url": "https://ntfy.sh",
     "ntfy_topic": "",
+    "telegram_api_base": "https://api.telegram.org",   # overridden by the test stub
+    "telegram_show_payload": "1",   # 0: never send the bytes to Telegram
     "socket_mode": "0666",       # see README: any local user may *ask*; approval is separate
-    "telegram_poll": "0",       # inline-button callbacks; ONLY with a dedicated bot
+    # Deliberately 0: a bot that an agent gateway also polls must not be polled
+    # here. `rootgate setup` writes 1 for the dedicated bot it provisions.
+    "telegram_poll": "0",
     "max_pending": "3",
     "min_interval": "5",
     "exec_timeout": "900",
     "max_wait": "900",           # cap on how long one `wait` may pin a server thread
 }
+
+# Chars of payload shown inline in a chat card before it becomes an attachment.
+CARD_PREVIEW = 2400
 
 
 # ---------------------------------------------------------------- config
@@ -145,17 +155,112 @@ def _ipv4_only(host, port, family=0, type_=0, proto=0, flags=0):
 socket.getaddrinfo = _ipv4_only
 
 
-def telegram_api(cfg, method, payload=None, timeout=40):
-    secrets = read_secrets(cfg)
-    tok = secrets.get("TELEGRAM_BOT_TOKEN")
+def _scrub(text, token):
+    if token:
+        text = text.replace(token, "<token>")
+    return text
+
+
+class TelegramError(RuntimeError):
+    """An API call that did not succeed; .code is the HTTP status (0 = network)."""
+
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def telegram_api(cfg, method, payload=None, timeout=40, token=None):
+    sec = read_secrets(cfg)
+    tok = token or sec.get("TELEGRAM_BOT_TOKEN")
     if not tok:
-        raise RuntimeError("no TELEGRAM_BOT_TOKEN in the secrets file")
+        raise TelegramError(0, "no TELEGRAM_BOT_TOKEN in the secrets file")
+    base = (cfg.get("telegram_api_base") or "https://api.telegram.org").rstrip("/")
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{tok}/{method}",
+        f"{base}/bot{tok}/{method}",
         data=json.dumps(payload or {}).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read() or b"{}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        # The status is the diagnosis: 401 wrong token, 409 another consumer is
+        # polling, 400 wrong chat id. Never let the URL (which carries the
+        # token) into an exception that the audit log will store.
+        raise TelegramError(exc.code, _scrub(f"{exc.code} {exc.reason}", tok)) from None
+    except Exception as exc:                          # noqa: BLE001
+        raise TelegramError(0, _scrub(f"{type(exc).__name__}: {exc}", tok)) from None
+
+
+def _tg_file(cfg, method, fields, filename, content, token=None):
+    """POST multipart/form-data (sendDocument has no JSON form)."""
+    sec = read_secrets(cfg)
+    tok = token or sec.get("TELEGRAM_BOT_TOKEN")
+    if not tok:
+        raise TelegramError(0, "no TELEGRAM_BOT_TOKEN in the secrets file")
+    base = (cfg.get("telegram_api_base") or "https://api.telegram.org").rstrip("/")
+    boundary = "----rootgate" + secrets.token_hex(8)
+    out = []
+    for name, value in fields.items():
+        if value is None:
+            continue
+        out.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    out.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; "
+               f"filename=\"{filename}\"\r\nContent-Type: text/x-shellscript\r\n\r\n".encode())
+    out.append(content.encode() + b"\r\n")
+    out.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(
+        f"{base}/bot{tok}/{method}", data=b"".join(out),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        raise TelegramError(exc.code, _scrub(f"{exc.code} {exc.reason}", tok)) from None
+    except Exception as exc:                          # noqa: BLE001
+        raise TelegramError(0, _scrub(f"{type(exc).__name__}: {exc}", tok)) from None
+
+
+def card_head(cfg, meta):
+    """The first line is the warning; everything the human needs to decide."""
+    return (f"<b>rootgate: approval needed</b> — this runs as <b>ROOT</b> with "
+            f"unrestricted privilege on <code>{html.escape(socket.gethostname())}</code>\n"
+            f"  id      <code>{meta['id']}</code>\n"
+            f"  from    {html.escape(str(meta['agent']))} (uid {meta['submitter']['uid']})\n"
+            f"  what    {html.escape(str(meta['desc']))}\n"
+            f"  sha256  <code>{meta['sha256']}</code>\n"
+            f"  expires in {int(cfg['ttl'])}s\n")
+
+
+def _clip_html(text, room):
+    """Escape for HTML and cut to `room` characters without splitting an entity.
+
+    Slicing escaped text can leave `&am`, which Telegram parses as a broken
+    entity and rejects: the request would never reach a human.
+    """
+    esc = html.escape(text)
+    if len(esc) <= room:
+        return esc
+    esc = esc[:room]
+    amp = esc.rfind("&")
+    if amp != -1 and ";" not in esc[amp:]:
+        esc = esc[:amp]
+    return esc
+
+
+def payload_text(cfg, rid):
+    with open(os.path.join(req_dir(cfg, rid), "payload.sh"), "rb") as fh:
+        return fh.read().decode("utf-8", "replace")
+
+
+def approval_keyboard(meta, second_stage=False):
+    """Callback buttons. The second stage exists only for payloads whose bytes
+    were not fully shown: one tap on 'Approve' is too cheap there."""
+    action = "A" if second_stage else "a"
+    return {"inline_keyboard": [[
+        {"text": "✅ Approve anyway" if second_stage else "✅ Approve",
+         "callback_data": cb_data(meta, action)},
+        {"text": "⛔ Deny", "callback_data": cb_data(meta, "d")},
+    ]]}
 
 
 def notify(cfg, rid, meta, token):
@@ -214,21 +319,53 @@ def notify(cfg, rid, meta, token):
     if cfg["notify"] == "telegram":
         # Credentials live in the secrets file (root-only), so no agent can read
         # them and no agent can deliver or intercept the approval link.
-        secrets = read_secrets(cfg)
-        tok = secrets.get("TELEGRAM_BOT_TOKEN")
-        chat = secrets.get("TELEGRAM_CHAT_ID")
+        head = card_head(cfg, meta)
+        sec = read_secrets(cfg)
+        tok = sec.get("TELEGRAM_BOT_TOKEN")
+        chat = sec.get("TELEGRAM_CHAT_ID")
         if not tok or not chat:
             raise RuntimeError("notify=telegram needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
         # Approve/deny inline: one tap, no browser, no tunnel. The callback_data
         # carries an HMAC the requester cannot compute, and the bot only accepts
         # presses from the configured chat id.
         poll = str(cfg.get("telegram_poll", "0")) not in ("0", "false", "")
+        show = str(cfg.get("telegram_show_payload", "1")) not in ("0", "false", "")
         if poll:
-            keyboard = {"inline_keyboard": [[
-                {"text": "✅ Approve", "callback_data": cb_data(meta, "a")},
-                {"text": "⛔ Deny", "callback_data": cb_data(meta, "d")},
-            ]]}
+            keyboard = approval_keyboard(meta)
             text = head
+            if show:
+                body = payload_text(cfg, rid)
+                esc = html.escape(body)
+                # Escaping expands the text (every `<` becomes `&lt;`), so the
+                # limit has to be checked on the rendered length or Telegram
+                # rejects the message and the request dies unread.
+                if len(body) <= CARD_PREVIEW and len(head) + len(esc) < 3600:
+                    text = head + "\n<pre>" + esc + "</pre>"
+                else:
+                    # Not everything fits: attach the exact bytes and require a
+                    # second tap, because the human has not read all of it.
+                    if not int(meta.get("confirm") or 0):
+                        meta = dict(meta, confirm=1)
+                        try:
+                            write_meta(cfg, rid, meta)
+                        except OSError:
+                            pass
+                    lines = body.splitlines() or [""]
+                    note = (f"\n… {max(0, len(lines) - 10)} more lines in the attached "
+                            f"{rid}.sh (sha256 above)")
+                    room = max(120, 980 - len(head) - len(note))
+                    preview = _clip_html("\n".join(lines[:10]), room)
+                    caption = head + "\n<pre>" + preview + "</pre>" + note
+                    _tg_file(cfg, "sendDocument",
+                             {"chat_id": chat, "caption": caption,
+                              "parse_mode": "HTML",
+                              "reply_markup": json.dumps(keyboard)},
+                             f"{rid}.sh", body)
+                    return
+            else:
+                text = (head + "\nthe payload is not sent to this channel "
+                        "(telegram_show_payload=0); approve from a root shell with:\n"
+                        f"  sudo rootgate approve {rid}\n")
         elif cfg["public_base"]:
             # No callback listener: hand the full URL to the browser via a button.
             # A URL in message text wraps, and a long-press copy takes only part
@@ -239,7 +376,8 @@ def notify(cfg, rid, meta, token):
         else:
             keyboard = None
             text = head
-        payload = {"chat_id": chat, "text": text, "disable_web_page_preview": True}
+        payload = {"chat_id": chat, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
         if keyboard:
             payload["reply_markup"] = keyboard
         telegram_api(cfg, "sendMessage", payload)
@@ -278,21 +416,46 @@ def poll_telegram(cfg):
     """Long-poll the bot for inline-button presses.
 
     Requires a bot the daemon owns: two consumers of the same token (this and an
-    agent gateway) steal each other's updates.
+    agent gateway) steal each other's updates. Telegram reports that as HTTP 409,
+    which is fatal here -- retrying silently turns it into "the buttons do
+    nothing", the least diagnosable failure this tool can have.
     """
     offset = None
+    failures = 0
     while True:
         try:
             body = {"timeout": 25, "allowed_updates": ["callback_query"]}
             if offset is not None:
                 body["offset"] = offset
             upd = telegram_api(cfg, "getUpdates", body, timeout=40)
+            failures = 0
             for u in upd.get("result", []):
                 offset = u["update_id"] + 1
                 cq = u.get("callback_query")
                 if cq:
                     handle_callback(cfg, cq)
-        except Exception:                                  # noqa: BLE001
+        except TelegramError as exc:
+            if exc.code in (401, 403, 404):
+                print(f"rootgate: telegram rejected the bot token ({exc}); inline "
+                      "approvals are dead until /etc/rootgate/secrets is fixed",
+                      flush=True)
+                audit(cfg, "telegram_auth_failed", error=str(exc))
+                return
+            if exc.code == 409:
+                print("rootgate: another consumer is polling this bot (HTTP 409). "
+                      "Telegram allows one getUpdates reader per bot; use a bot "
+                      "dedicated to rootgate. Inline approvals are off.", flush=True)
+                audit(cfg, "telegram_conflict", error=str(exc))
+                return
+            failures += 1
+            if failures in (1, 10) or failures % 60 == 0:
+                print(f"rootgate: telegram poll failed ({exc}); retrying", flush=True)
+            time.sleep(5)
+        except Exception as exc:                              # noqa: BLE001
+            failures += 1
+            if failures in (1, 10) or failures % 60 == 0:
+                print(f"rootgate: telegram poll error: {type(exc).__name__}: {exc}",
+                      flush=True)
             time.sleep(5)
 
 
@@ -302,33 +465,67 @@ def handle_callback(cfg, cq):
         return
     action, rid, sig = parts
     meta = read_meta(cfg, rid)
-    chat = str(read_secrets(cfg).get("TELEGRAM_CHAT_ID", ""))
+    sec = read_secrets(cfg)
+    chat = str(sec.get("TELEGRAM_CHAT_ID", ""))
+    allowed = {s.strip() for s in str(sec.get("TELEGRAM_USER_IDS", "")).split(",")
+               if s.strip()}
     who = str((cq.get("from") or {}).get("id", ""))
     cq_id = cq.get("id")
+    msg = cq.get("message") or {}
+    press_chat = str((msg.get("chat") or {}).get("id", ""))
 
     if not meta:
         telegram_api(cfg, "answerCallbackQuery",
-                     {"callback_query_id": cq_id, "text": "unknown request", "show_alert": True})
+                     {"callback_query_id": cq_id, "text": "unknown request",
+                      "show_alert": True})
         return
-    if not hmac.compare_digest(cb_sig(meta, action), sig) or (chat and who != chat):
-        audit(cfg, "decision_rejected", id=rid, by="telegram", from_id=who)
+    # The press must come from the configured chat, and -- in a group, where the
+    # chat id is not the person -- from one of the listed humans.
+    chat_ok = bool(chat) and press_chat == chat
+    user_ok = (not allowed) or (who in allowed)
+    if not hmac.compare_digest(cb_sig(meta, action), sig) or not chat_ok or not user_ok:
+        audit(cfg, "decision_rejected", id=rid, by="telegram", from_id=who,
+              chat=press_chat)
         telegram_api(cfg, "answerCallbackQuery",
-                     {"callback_query_id": cq_id, "text": "not authorised", "show_alert": True})
+                     {"callback_query_id": cq_id, "text": "not authorised",
+                      "show_alert": True})
         return
 
-    approve = action == "a"
+    # Payload not fully visible in the card: the first tap asks for confirmation
+    # rather than deciding. A different action byte, so it is a different HMAC.
+    if action == "a" and int(meta.get("confirm") or 0):
+        audit(cfg, "confirm_requested", id=rid, by="telegram")
+        telegram_api(cfg, "answerCallbackQuery",
+                     {"callback_query_id": cq_id,
+                      "text": "not all bytes were shown — tap Approve anyway"})
+        mid = msg.get("message_id")
+        if mid:
+            try:
+                telegram_api(cfg, "editMessageReplyMarkup", {
+                    "chat_id": chat, "message_id": mid,
+                    "reply_markup": approval_keyboard(meta, second_stage=True)})
+            except TelegramError:
+                pass
+        return
+
+    approve = action in ("a", "A")
     ok = apply_decision(cfg, rid, approve, by="telegram")
     verdict = ("approved" if approve else "denied") if ok else "already decided or expired"
     telegram_api(cfg, "answerCallbackQuery", {"callback_query_id": cq_id, "text": verdict})
 
-    msg = cq.get("message") or {}
     mid = msg.get("message_id")
     if mid:
         stamp = time.strftime("%H:%M:%S")
-        telegram_api(cfg, "editMessageText", {
-            "chat_id": chat, "message_id": mid,
-            "text": (msg.get("text") or rid) + f"\n\n→ {verdict} at {stamp}",
-            "reply_markup": {"inline_keyboard": []}})
+        try:
+            telegram_api(cfg, "editMessageText", {
+                "chat_id": chat, "message_id": mid,
+                "text": (msg.get("text") or rid) + f"\n\n→ {verdict} at {stamp}",
+                "reply_markup": {"inline_keyboard": []}})
+        except TelegramError:
+            # A caption-only message (the attachment card) cannot be edited as
+            # text; post the verdict as its own message instead of losing it.
+            telegram_api(cfg, "sendMessage",
+                         {"chat_id": chat, "text": f"{rid} → {verdict} at {stamp}"})
     if ok and approve:
         threading.Thread(target=report_result, args=(cfg, rid, chat, mid), daemon=True).start()
 
@@ -517,6 +714,10 @@ class Handler(socketserver.StreamRequestHandler):
         os.chmod(payload, 0o600)
 
         token = secrets.token_urlsafe(32)
+        # Whether the chat card will show every byte. If not (long payload, or
+        # telegram_show_payload=0) the first Approve tap only asks again.
+        show_all = (str(cfg.get("telegram_show_payload", "1")) not in ("0", "false", "")
+                    and len(raw) <= CARD_PREVIEW)
         meta = {
             "id": rid,
             "created": now(),
@@ -526,6 +727,7 @@ class Handler(socketserver.StreamRequestHandler):
             "agent": (req.get("name") or "unknown")[:60],
             "submitter": self.identify(uid),
             "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+            "confirm": 0 if show_all else 1,
             "state": "pending",
         }
         write_meta(cfg, rid, meta)
@@ -839,17 +1041,44 @@ def cmd_serve(args, cfg):
     if cfg["notify"] == "file" and not cfg["notify_file"]:
         raise SystemExit("notify=file needs notify_file")
     if cfg["notify"] == "telegram":
-        if str(cfg.get("telegram_poll", "0")) not in ("0", "false", ""):
+        poll = str(cfg.get("telegram_poll", "0")) not in ("0", "false", "")
+        poll_ok = poll
+        # Startup checks an operator can read in the journal: which bot, and
+        # whether polling is even possible (Telegram allows one reader; a webhook
+        # blocks getUpdates entirely and looks identical to "buttons do nothing").
+        try:
+            me = telegram_api(cfg, "getMe", {}, timeout=15).get("result", {})
+            print(f"rootgate: telegram bot @{me.get('username', '?')} "
+                  f"(id {me.get('id', '?')})", flush=True)
+            hook = telegram_api(cfg, "getWebhookInfo", {}, timeout=15).get("result", {})
+            if hook.get("url"):
+                print("rootgate: a webhook is set on this bot, so getUpdates cannot "
+                      "work; inline approvals are off. Remove it with deleteWebhook "
+                      "or use a dedicated bot.", flush=True)
+                poll_ok = False
+        except TelegramError as exc:
+            print(f"rootgate: telegram startup check failed ({exc}); will keep "
+                  "trying in the poll loop", flush=True)
+        except Exception as exc:                          # noqa: BLE001
+            print(f"rootgate: telegram startup check error: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+        if poll and poll_ok:
             print("rootgate: polling the bot for inline-button presses "
                   "(this bot must not also be used by an agent gateway)", flush=True)
             threading.Thread(target=poll_telegram, args=(cfg,), daemon=True).start()
-        else:
+        elif not poll:
             print("rootgate: telegram_poll disabled - approval is by link only; "
-                  "inline buttons need a dedicated bot", flush=True)
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", int(cfg["http_port"])), Page)
-    httpd.cfg = cfg
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    print(f"rootgate {VERSION}: socket {cfg['socket']}, page 127.0.0.1:{cfg['http_port']}, "
+                  "inline buttons need a dedicated bot (rootgate setup writes this)",
+                  flush=True)
+    port = int(cfg.get("http_port") or 0)
+    if port > 0:
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Page)
+        httpd.cfg = cfg
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        page = f"127.0.0.1:{port}"
+    else:
+        page = "disabled (http_port=0)"
+    print(f"rootgate {VERSION}: socket {cfg['socket']}, page {page}, "
           f"notify={cfg['notify']}, euid={os.geteuid()}", flush=True)
     try:
         srv.serve_forever()
@@ -951,6 +1180,395 @@ def cmd_deny(args, cfg):
     return 0 if out.get("ok") else 1
 
 
+# ---------------------------------------------------------------- setup
+def _secret_kv(path):
+    out = {}
+    if os.path.exists(path):
+        with open(path) as fh:
+            for line in fh:
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    out[k.strip()] = v.strip()
+    return out
+
+
+def _write_secret_kv(path, kv):
+    """Rewrite the secrets file 0600 root. A None value deletes that key."""
+    cur = _secret_kv(path)
+    for k, v in kv.items():
+        if v is None:
+            cur.pop(k, None)
+        else:
+            cur[k] = v
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("# rootgate secrets - root-only (0600). Agents must never read this.\n")
+        for k in sorted(cur):
+            fh.write(f"{k}={cur[k]}\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    if os.geteuid() == 0:
+        os.chown(tmp, 0, 0)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _config_path():
+    return os.environ.get("ROOTGATE_CONFIG", "/etc/rootgate/config.json")
+
+
+def _write_config_file(kv):
+    path = _config_path()
+    cur = {}
+    if os.path.exists(path):
+        try:
+            with open(path) as fh:
+                cur = json.load(fh)
+        except ValueError:
+            raise SystemExit(f"{path} is not valid json; fix it first")
+    cur.update(kv)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(cur, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    if os.geteuid() == 0:
+        os.chown(tmp, 0, 0)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(args, 127, "", "systemctl not found")
+
+
+def _ask_secret(prompt):
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt).strip()
+    return (sys.stdin.readline() or "").strip()
+
+
+def _try_write(fn, what):
+    """Run a file-write step, reporting the permission error instead of a traceback."""
+    try:
+        fn()
+        return True
+    except OSError as exc:
+        print(f"cannot write {what}: {exc}", file=sys.stderr)
+        return False
+
+
+def _wait_for_message(cfg, token, wait):
+    """Return the first Telegram message sent to the bot (chat discovery)."""
+    offset = None
+    deadline = time.time() + max(5, wait)
+    while time.time() < deadline:
+        body = {"timeout": 20, "allowed_updates": ["message"]}
+        if offset is not None:
+            body["offset"] = offset
+        try:
+            upd = telegram_api(cfg, "getUpdates", body, timeout=30, token=token)
+        except TelegramError as exc:
+            if exc.code == 409:
+                print("another process is polling this bot (HTTP 409). Stop the agent "
+                      "gateway that shares the token, then re-run setup.", file=sys.stderr)
+                return None
+            raise
+        for u in upd.get("result", []):
+            offset = u["update_id"] + 1
+            m = u.get("message") or u.get("edited_message")
+            if m and (m.get("chat") or {}).get("id") is not None:
+                return m
+    return None
+
+
+def _restart_unit(args):
+    if args.no_systemd:
+        print("  (--no-systemd: not restarting the unit)")
+        return 0
+    r = _systemctl("restart", "rootgate.service")
+    if r.returncode != 0:
+        print(f"could not restart rootgate.service: {r.stderr.strip()}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_setup(args, cfg):
+    """Provision the approval channel end to end: token in, proof out."""
+    prod = cfg["secrets"] == "/etc/rootgate/secrets"
+    if prod and os.geteuid() != 0:
+        print("rootgate setup writes a root-only config; run: sudo rootgate setup",
+              file=sys.stderr)
+        return 1
+    if not prod:
+        print("warning: running against a non-production config "
+              f"({cfg['secrets']}); continuing")
+
+    channel = args.channel
+    if not channel:
+        if sys.stdin.isatty():
+            ans = input("approval channel - telegram (phone buttons, no VPS) or "
+                        "console (root shell only)? [telegram]: ").strip().lower()
+            channel = ans or "telegram"
+        else:
+            channel = "telegram"
+    if channel not in ("telegram", "console"):
+        print("channel must be 'telegram' or 'console'", file=sys.stderr)
+        return 1
+
+    if channel == "console":
+        if not _try_write(lambda: _write_config_file({"notify": "console",
+                                                      "telegram_poll": "0"}),
+                          _config_path()):
+            return 1
+        print("console channel: requests land in the journal and /dev/console;")
+        print("approve them with: sudo rootgate approve <id>")
+        return _restart_unit(args)
+
+    token = None
+    if args.token_file:
+        with open(args.token_file) as fh:
+            token = fh.read().strip()
+        print(f"  token read from {args.token_file} (for testing/automation)")
+    if not token:
+        token = _ask_secret("bot token from @BotFather (input hidden): ")
+    if not token:
+        print("no token given", file=sys.stderr)
+        return 1
+
+    try:
+        me = telegram_api(cfg, "getMe", {}, timeout=20, token=token).get("result", {})
+    except TelegramError as exc:
+        print(f"that token does not work: {exc}", file=sys.stderr)
+        return 1
+    username = me.get("username", "")
+    print(f"  bot is @{username} (id {me.get('id', '?')})")
+
+    hook = telegram_api(cfg, "getWebhookInfo", {}, timeout=20,
+                        token=token).get("result", {})
+    if hook.get("url"):
+        print("this bot has a webhook set, so getUpdates cannot work:", file=sys.stderr)
+        print(f"  {hook['url']}", file=sys.stderr)
+        print("remove it (deleteWebhook) or use a dedicated bot; nothing changed.",
+              file=sys.stderr)
+        return 1
+
+    # One reader per bot: stop ours before we poll for the /start message.
+    if not args.no_systemd:
+        _systemctl("stop", "rootgate.service")
+    if not _try_write(lambda: _write_secret_kv(cfg["secrets"],
+                                               {"TELEGRAM_BOT_TOKEN": token}),
+                      cfg["secrets"]):
+        return 1
+
+    print(f"\nOpen https://t.me/{username} and send it any message (e.g. /start).")
+    print(f"Waiting up to {args.wait}s for it...")
+    msg = _wait_for_message(cfg, token, args.wait)
+    if not msg:
+        print("no message arrived. The token is saved but the channel is not "
+              "configured; re-run setup when you can open the link.", file=sys.stderr)
+        _restart_unit(args)
+        return 1
+
+    chat = msg.get("chat") or {}
+    chat_id = str(chat["id"])
+    kind = chat.get("type", "private")
+    secret_updates = {"TELEGRAM_CHAT_ID": chat_id}
+    if kind == "private":
+        secret_updates["TELEGRAM_USER_IDS"] = None       # chat id is the person
+        print(f"  chat {chat_id} (private)")
+    else:
+        sender = str((msg.get("from") or {}).get("id", ""))
+        if not sender:
+            print("group chat without a sender id; refusing", file=sys.stderr)
+            return 1
+        secret_updates["TELEGRAM_USER_IDS"] = sender
+        print(f"  chat {chat_id} ({kind}); only user {sender} may approve")
+    if not _try_write(lambda: _write_secret_kv(cfg["secrets"], secret_updates),
+                      cfg["secrets"]):
+        _restart_unit(args)
+        return 1
+
+    if not _try_write(lambda: _write_config_file({"notify": "telegram",
+                                                  "telegram_poll": "1",
+                                                  "public_base": "",
+                                                  "http_port": "0"}),
+                      _config_path()):
+        _restart_unit(args)
+        return 1
+    print("  page disabled (http_port=0): approvals are the chat buttons")
+    if _restart_unit(args) != 0:
+        return 1
+    if args.no_verify:
+        print("\nverification skipped (--no-verify).")
+        return 0
+    return _verify(cfg)
+
+
+def _verify(cfg):
+    """The claim worth making: an approved payload really ran as root."""
+    print("\nVerifying: submitting `id -un` and waiting for your tap...")
+    cfg = load_config()
+    payload = b"#!/bin/bash\nid -un\n"
+    resp = None
+    for attempt in (1, 2):
+        try:
+            resp = call(cfg, {"op": "submit",
+                              "script": base64.b64encode(payload).decode(),
+                              "desc": "rootgate setup: prove an approval runs as root",
+                              "name": "rootgate setup"})
+        except Exception as exc:                          # noqa: BLE001
+            print(f"cannot reach the daemon: {exc}", file=sys.stderr)
+            return 1
+        if resp.get("ok"):
+            break
+        if "recently" in str(resp.get("error")) and attempt == 1:
+            time.sleep(6)
+            continue
+        print("could not submit the test payload:", resp.get("error"), file=sys.stderr)
+        return 1
+    rid = resp["id"] if resp and resp.get("ok") else None
+    if not rid:
+        print("could not submit the test payload", file=sys.stderr)
+        return 1
+    print(f"  request {rid} is on your phone. Tap Approve.")
+    deadline = time.time() + min(int(cfg["ttl"]), 300)
+    meta = None
+    while time.time() < deadline:
+        meta = call(cfg, {"op": "status", "id": rid}).get("meta")
+        if meta and meta["state"] in ("done", "failed", "denied", "expired", "refused"):
+            break
+        time.sleep(1)
+    log = call(cfg, {"op": "log", "id": rid}).get("log", "").strip()
+    if meta and meta.get("state") == "done" and log.splitlines()[:1] == ["root"]:
+        print("\nPASS - the payload you approved ran as root.")
+        print("  try it:  echo 'id -un' > /tmp/who.sh && rootgate submit /tmp/who.sh "
+              "--desc 'print identity'")
+        return 0
+    state = meta.get("state") if meta else "no answer (expired?)"
+    print(f"\nFAIL - state={state}, log={log[:200]!r}", file=sys.stderr)
+    print("  look at: journalctl -u rootgate -n 50 --no-pager", file=sys.stderr)
+    print("           sudo tail -20 /var/log/rootgate.log", file=sys.stderr)
+    print("  then:    sudo rootgate doctor", file=sys.stderr)
+    return 1
+
+
+# ---------------------------------------------------------------- doctor
+def cmd_doctor(args, cfg):
+    """Read-only: say what is broken, not just that something is."""
+    fails = warns = 0
+
+    def say(level, msg):
+        nonlocal fails, warns
+        if level == "FAIL":
+            fails += 1
+        elif level == "WARN":
+            warns += 1
+        print(f"  {level:4}  {msg}")
+
+    print(f"rootgate doctor - {socket.gethostname()}, v{VERSION}\n")
+    st = _systemctl("is-active", "rootgate.service")
+    active = st.stdout.strip()
+    say("OK" if active == "active" else "FAIL", f"rootgate.service: {active or 'unknown'}")
+
+    if os.path.exists(cfg["socket"]):
+        say("OK", f"socket {cfg['socket']} {oct(os.stat(cfg['socket']).st_mode & 0o777)}")
+    else:
+        say("FAIL", f"socket {cfg['socket']} is missing")
+    d = os.path.dirname(cfg["socket"])
+    if os.path.isdir(d):
+        mode = os.stat(d).st_mode & 0o777
+        say("OK" if mode & 0o001 else "FAIL",
+            f"socket dir {d} {oct(mode)} (must be traversable by other: o+x)")
+    try:
+        v = call(cfg, {"op": "ping"}, timeout=5)
+        say("OK", f"daemon answers (euid {v.get('euid')})")
+    except Exception as exc:                              # noqa: BLE001
+        say("FAIL", f"daemon does not answer on the socket: {exc}")
+
+    sec = {}
+    secrets_readable = False
+    if os.path.exists(cfg["secrets"]):
+        mode = os.stat(cfg["secrets"]).st_mode & 0o777
+        say("OK" if not mode & 0o077 else "FAIL",
+            f"secrets {cfg['secrets']} {oct(mode)} (must be 0600 or stricter)")
+        try:
+            sec = _secret_kv(cfg["secrets"])
+            secrets_readable = True
+            say("OK" if sec else "WARN",
+                "secrets keys: " + (", ".join(sorted(sec)) or "none"))
+        except PermissionError:
+            say("FAIL" if os.geteuid() == 0 else "WARN",
+                "cannot read the secrets file (run doctor as root)")
+    else:
+        say("FAIL", f"secrets {cfg['secrets']} is missing")
+
+    print(f"\n  channel {cfg['notify']}")
+    if cfg["notify"] == "telegram":
+        poll = str(cfg.get("telegram_poll", "0")) not in ("0", "false", "")
+        if secrets_readable and not sec.get("TELEGRAM_CHAT_ID"):
+            say("FAIL", "TELEGRAM_CHAT_ID is not set - no request can be delivered")
+        if poll:
+            try:
+                me = telegram_api(cfg, "getMe", {}, timeout=10).get("result", {})
+                say("OK", f"bot @{me.get('username')}")
+                hook = telegram_api(cfg, "getWebhookInfo", {}, timeout=10).get("result", {})
+                say("FAIL" if hook.get("url") else "OK",
+                    "webhook: " + (hook.get("url") or "none (polling works)"))
+            except TelegramError as exc:
+                say("FAIL", f"telegram: {exc}")
+        else:
+            where = "the page" if cfg["public_base"] else "a root shell"
+            say("WARN", f"telegram_poll=0: no inline buttons; approval needs {where}")
+        if sec.get("TELEGRAM_USER_IDS"):
+            say("OK", "approvers: " + sec["TELEGRAM_USER_IDS"])
+        if not cfg["public_base"] and _systemctl("--user", "is-enabled",
+                                                 "rootgate-tunnel.service").stdout.strip() == "enabled":
+            say("WARN", "the page tunnel unit is enabled but public_base is empty")
+
+    try:
+        reqs = call(cfg, {"op": "list"}).get("requests", [])
+        pend = [r for r in reqs if r["state"] == "pending"]
+        say("OK", f"{len(pend)} pending (max_pending {cfg['max_pending']}, "
+                  f"ttl {cfg['ttl']}s)")
+    except Exception:                                     # noqa: BLE001
+        pass
+
+    try:
+        with open(cfg["log"]) as fh:
+            lines = fh.read().splitlines()[-200:]
+        errs = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("event") in ("notify_failed", "telegram_conflict",
+                                    "telegram_auth_failed", "execution_refused"):
+                errs.append(rec)
+        say("WARN" if errs else "OK",
+            f"{len(errs)} delivery/exec errors in the last 200 audit lines"
+            + (f" (last: {errs[-1].get('event')} {str(errs[-1].get('error', ''))[:80]})"
+               if errs else ""))
+    except FileNotFoundError:
+        say("WARN", "no audit log yet")
+    except PermissionError:
+        say("WARN", "cannot read the audit log (run doctor as root)")
+
+    if os.geteuid() != 0:
+        print("\n  (some checks need root: sudo rootgate doctor)")
+    print(f"\n{fails} fail, {warns} warn")
+    return 1 if fails else 0
+
+
 def cmd_log(args, cfg):
     print(call(cfg, {"op": "log", "id": args.id}).get("log", ""), end="")
     return 0
@@ -997,6 +1615,23 @@ def main(argv=None):
     s = sub.add_parser("deny", help="deny a pending request")
     s.add_argument("id")
     s.set_defaults(fn=cmd_deny)
+
+    s = sub.add_parser("setup", help="configure the approval channel (root)")
+    s.add_argument("--channel", choices=["telegram", "console"],
+                   help="default: ask; telegram means phone buttons, no VPS")
+    s.add_argument("--token-file",
+                   help="read the bot token from a file instead of prompting "
+                        "(automation/testing; the prompt does not echo)")
+    s.add_argument("--wait", type=int, default=180,
+                   help="seconds to wait for the first message to the bot")
+    s.add_argument("--no-verify", action="store_true",
+                   help="skip the end-to-end approval test (not recommended)")
+    s.add_argument("--no-systemd", action="store_true",
+                   help="do not stop/restart rootgate.service (testing)")
+    s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("doctor", help="read-only diagnosis of the install")
+    s.set_defaults(fn=cmd_doctor)
 
     args = p.parse_args(argv)
     if args.socket:

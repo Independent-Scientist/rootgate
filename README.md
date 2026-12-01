@@ -34,9 +34,10 @@ payload looks wrong, deny it — the request is not the action.
   executor re-hashes immediately before running and refuses if the file changed.
 - **Single use, short life.** 256-bit token, one decision, `ttl` (default 600 s),
   expired means denied.
-- **Two ways to be the human.** A root shell (`sudo rootgate approve <id>`, which
-  prints the payload and makes you echo its hash), or the link delivered to the
-  notification channel.
+- **Two ways to be the human.** Approve/Deny buttons in the chat (the default:
+  no server, no open port), or a root shell (`sudo rootgate approve <id>`, which
+  prints the payload and makes you echo its hash). The optional browser page is
+  a third way for people who want a URL.
 - **Agent-agnostic.** One unix socket, one JSON protocol, one CLI. It knows
   nothing about Hermes or any other agent. Identity shown to the human is best
   effort: uid, pid, exe, cwd, plus a self-declared name.
@@ -74,26 +75,38 @@ Honest labelling, because "it works" is not uniform across these:
 
 | area | status |
 |---|---|
-| `notify: telegram` — message delivery, link button, approval round trip | **tested end to end** against the live Bot API; this is the only notification channel exercised for real |
-| approval page over TLS (nginx + reverse tunnel + cert) | tested end to end; a submitted command ran as root from a phone approval |
+| `notify: telegram` — message delivery, link button, approval round trip | **tested end to end** against the live Bot API |
+| approval page over TLS (nginx + reverse tunnel + cert) | tested end to end; a submitted command ran as root from a phone approval (now optional; `extras/public-page/`) |
 | `notify: console` | exercised on a real host — the prompt lands in the journal and `sudo rootgate approve` works |
 | `notify: ntfy` | **untested.** Same code path as telegram, never run against a live topic |
-| inline buttons (`telegram_poll: 1`) | decision logic tested with a stubbed Telegram API (wrong HMAC, wrong chat, replay, happy path); **never tested against a real dedicated bot** |
-| CLI, MCP server, hash pinning, single use, TTL, rate limits | 16 unprivileged tests, run on every change |
+| inline buttons, payload-in-card, two-tap for attachments, chat/user allowlist, 409 handling | **tested against a stubbed Bot API** (15 tests: card bytes and escaping, wrong chat, wrong user in a group, one-tap vs two-tap, withheld payload, conflict, setup state machine). Real-bot round trip: see below |
+| `rootgate setup` | state machine tested unprivileged (bad token, webhook set, no message, private chat, group chat); the end-to-end verify step needs a real bot |
+| CLI, MCP server, hash pinning, single use, TTL, rate limits | 22 unprivileged tests, run on every change |
 | running on a second, unrelated host | tested: installed on a second machine and executed a root command after approval (`decided_by root`, log `root`) |
 | multi-user hosts (`socket_mode: 0660` + a group) | **untested.** The default `0666` socket is what has been used |
 
-So: Telegram is the supported, proven channel. Everything else is either
-partially exercised or code-only — treat it as "probably fine", not as verified.
+So: Telegram is the supported channel. Everything else is either partially
+exercised or code-only — treat it as "probably fine", not as verified. The one
+claim not yet closed on a real bot is the 0.4.0 button round trip; `rootgate
+setup` is built to close it in one tap on first install, and says PASS only when
+the log says `root`.
 
 ## Install
 
-Two steps: the broker as root, then the Hermes integration as your user.
+Three commands: the broker as root, the approval channel, then the agent
+integration as your user.
 
 ```
 sudo ./install.sh             # /usr/local/sbin, systemd unit, /etc/rootgate
+sudo rootgate setup           # bot token in, one tap, proof it worked
 ./tools/integrate-hermes.sh   # registers the MCP server, installs the skill
 ```
+
+`rootgate setup` is the whole phone-approval story: create a bot in @BotFather
+(60 seconds, no server), paste the token at a hidden prompt, send the bot any
+message, and it captures the chat id itself. It then writes the config, restarts
+the unit and submits a harmless `id -un` so your approval produces a real
+`root` line. No VPS, no certificate, no tunnel, no ports open.
 
 `integrate-hermes.sh` is safe to re-run: it skips registration if the server is
 already configured, runs `hermes mcp test` and fails loudly if the server does
@@ -103,31 +116,40 @@ in the running session, and set the approval channel.
 Installs `/usr/local/sbin/rootgate`, `/etc/systemd/system/rootgate.service`,
 `/etc/rootgate/{config.json,secrets}`, `/var/lib/rootgate`, and enables the unit.
 
+Anything looks wrong later: `sudo rootgate doctor` (read-only; it checks the
+unit, socket mode, secrets mode and key names, the bot token, the webhook,
+pending requests and recent audit errors, and exits non-zero on a real fault).
+
 ## Configure `/etc/rootgate/config.json`
 
 | key | meaning |
 |---|---|
-| `notify` | `console` (default), `telegram` (**the only channel tested against a real service**), `ntfy` (untested), `file` (tests only) |
-| `telegram_poll` | `1` only with a bot dedicated to rootgate; enables inline buttons |
-| `public_base` | external base URL for approval links, e.g. `https://abc.ngrok-free.app`; empty means `http://127.0.0.1:8733` (useless from a phone) |
-| `http_port` | approval page port, bound to 127.0.0.1 only |
+| `notify` | `telegram` (the tested channel; set by `rootgate setup`), `console` (default), `ntfy` (untested), `file` (tests only) |
+| `telegram_poll` | `1` enables inline buttons; `setup` writes it. Only for a bot the daemon owns — see below |
+| `telegram_show_payload` | `1` (default) puts the payload in the chat card. `0` withholds the bytes and forces `sudo rootgate approve`, for payloads that carry secrets |
+| `public_base` | external base URL for approval links, e.g. `https://abc.ngrok-free.app`; empty means `http://127.0.0.1:8733` (page only) |
+| `http_port` | approval page port, loopback only; `0` (the default) means no page and no HTTP listener at all |
 | `ttl` | seconds an approval stays valid |
 | `socket_mode` | mode of the unix socket, default `0666` (see below) |
 | `max_pending`, `min_interval` | per-uid limits |
 | `exec_timeout` | hard cap on a payload's runtime |
 
-**Telegram** (fits this setup): create a bot, put
-`TELEGRAM_BOT_TOKEN=…` and `TELEGRAM_CHAT_ID=…` in `/etc/rootgate/secrets`
-(root-only, 0600), set `"notify": "telegram"`. The approval arrives as a message
-with a button, and the agent never sees the bot token, the message, or the link.
+**Telegram** (the default, and the only channel that needs no server): create a
+bot in @BotFather, then run `sudo rootgate setup` and paste the token when asked.
+The token goes into `/etc/rootgate/secrets` (root-only, 0600); approvals arrive
+as messages with the payload in the card and **✅ Approve / ⛔ Deny** buttons.
+
+Want the channel by hand? Put `TELEGRAM_BOT_TOKEN=…` and `TELEGRAM_CHAT_ID=…` in
+`/etc/rootgate/secrets`, set `"notify": "telegram"` and `"telegram_poll": "1"`.
+For a group chat, also set `TELEGRAM_USER_IDS=123,456`: the chat id only names
+the chat, so without the user list every member of the group could approve root.
 
 **ntfy**: install the app, subscribe to a long random topic, set `ntfy_topic`.
 On public ntfy.sh anyone who guesses the topic can read the link — use a 30+
 character random topic, or self-host with access control.
 
-Reaching the page from a phone needs a tunnel you control (`ngrok http 8733` on
-gb360-style box, `ssh -R`), and `public_base` set to it. Do not bind the page to
-anything but loopback.
+A browser page is optional and needs a reachable URL; see
+`extras/public-page/`. Do not bind the page to anything but loopback.
 
 ### Why the socket is 0666
 
@@ -194,39 +216,58 @@ neither replaces the other.
 
 ## Approving inside Telegram (inline buttons)
 
-With `"notify": "telegram"` the request arrives as a message with **✅ Approve**
-and **⛔ Deny** buttons. A press is verified three ways before anything runs:
+With `"notify": "telegram"` and `telegram_poll: 1` the request arrives as a
+message that *shows the payload* — escaped, in a monospace block, under a first
+line that says it runs as **root with unrestricted privilege** on the named
+host. A press is verified three ways before anything runs:
 
-- `callback_data` is `a|d:<id>:<16 hex>`, where the hex is `HMAC-SHA256(key=token_sha256, "action:id")`.
+- `callback_data` is `a|A|d:<id>:<16 hex>`, where the hex is `HMAC-SHA256(key=token_sha256, "<action>:<id>")`.
   The requester never sees `token_sha256`, so it cannot forge a press for its own
   request;
-- the press must come from the configured `TELEGRAM_CHAT_ID`;
+- the press must come from the configured `TELEGRAM_CHAT_ID`, and — when
+  `TELEGRAM_USER_IDS` is set — from one of those users (a group chat id names a
+  chat, not a person);
 - the decision still goes through the normal path (hash re-checked, single use,
   TTL), and the result — `rc` plus the log — is posted back into the chat.
 
-**This needs a bot the daemon owns.** Set `"telegram_poll": "1"` only for such a
-bot. Telegram keeps a single update queue per bot: if an agent gateway is polling
-the same token, the two consumers steal each other's updates — the daemon would
-swallow the agent's messages, and the agent the button presses. The default is
-`0` (link-only approvals) deliberately.
+Payloads too long for one message (over ~2400 characters) arrive as the first
+ten lines inline plus the exact bytes as an attached `<id>.sh`. Those need **two
+taps**: the first rewrites the keyboard to "Approve anyway", because the human
+has not read all of it. `telegram_show_payload: 0` withholds the bytes entirely
+and makes the card say to approve from a root shell.
 
-## Publishing the page to a phone
+**This needs a bot the daemon owns.** Telegram keeps one update queue per bot and
+allows one `getUpdates` reader: if an agent gateway polls the same token, the two
+consumers steal each other's updates. The daemon treats the resulting HTTP 409 as
+fatal for polling and says so in the journal, because retrying silently is
+indistinguishable from "the buttons do nothing". Use a bot per host, named
+`<hostname>-rootgate`.
 
-Full runbook: **`deploy/vps.md`**. Two scripts do the work on any host:
+## Optional: a browser page instead of chat buttons
+
+You do not need this to approve from a phone — the Telegram buttons are the
+default. The page exists for people who want a URL in a browser (no Telegram
+account, or a bigger view of a long payload), and it needs a reachable address,
+which is the one thing that costs infrastructure.
+
+Full runbook: **`extras/public-page/vps.md`**. Two scripts do the work on any host:
 
 ```
-sudo ./deploy/vps-provision.sh approve.example.com 2224   # on the VPS: nginx, cert, ufw, relay
-./deploy/target-setup.sh <user>@<vps> approve.example.com 2224   # on the target: key, tunnels
+sudo ./extras/public-page/vps-provision.sh approve.example.com 2224   # on the VPS: nginx, cert, ufw, relay
+./extras/public-page/target-setup.sh <user>@<vps> approve.example.com 2224   # on the target: key, tunnels
 ```
 
-The daemon never runs on the VPS — the VPS is a front door that terminates TLS
-and forwards to a reverse tunnel the target opens outward. Nothing is exposed
-inbound on the target. The token rides in the URL fragment and is sent as a
-header, so it never appears in a request line, a proxy log, or a `Referer`.
+Set `http_port: 8733` (the page binds loopback only) and `public_base` to the
+public URL. The daemon never runs on the VPS — the VPS is a front door that
+terminates TLS and forwards to a reverse tunnel the target opens outward.
+Nothing is exposed inbound on the target. The token rides in the URL fragment and
+is sent as a header, so it never appears in a request line, a proxy log, or a
+`Referer`.
 
 Prefer no third party at all? Use WireGuard/Tailscale between phone and target
-and point `public_base` at the private address, or skip the page entirely and use
-the Telegram button path.
+and point `public_base` at the private address. Either way, the page and the chat
+card differ on one axis worth naming: the page keeps the payload on infrastructure
+you control, Telegram keeps a copy in its cloud. Choose accordingly.
 
 ## Operations
 
@@ -264,14 +305,21 @@ first — otherwise "approve before root" describes a machine where root is one
 ## Tests
 
 ```
-./test-rootgate.sh          # 16 checks, unprivileged, no systemd, no root
+./test-rootgate.sh          # 22 checks, unprivileged, no systemd, no root
+./test-0.4.sh               # 15 checks of the Telegram path against a local stub
 ```
 
-Covers: no token in the submit response, wrong token rejected, right token
-approves, payload runs and log captured, token replay refused, tampered payload
-refused **and not executed**, expiry, rate limiting. The approval page is the
-same code path (GET renders, POST decides) and was verified separately against a
-live daemon.
+`test-rootgate.sh` covers: no token in the submit response, wrong token rejected,
+right token approves, payload runs and log captured, token replay refused,
+tampered payload refused **and not executed**, expiry, rate limiting.
+
+`test-0.4.sh` starts a fake Bot API on loopback and covers: the card contains the
+escaped bytes, `desc` markup cannot inject HTML, a fully-shown payload needs one
+tap, an attached payload needs two, a press from another chat or another user in
+a group is refused, `telegram_show_payload: 0` withholds the bytes, HTTP 409
+stops the poll loop loudly, `http_port: 0` binds nothing, and the whole setup
+state machine (bad token, webhook set, no message arriving, private and group
+chat discovery, secrets written 0600).
 
 ## FAQ
 
@@ -287,8 +335,9 @@ credentials live in a root-only file.
 
 Indirectly, and deliberately so. The agent gets *no* standing privilege: each
 privileged action is its own request, pinned to a hash, with a TTL and one use.
-The risk that remains is you approving something bad — which is why the page shows
-the payload verbatim, in full, under a warning that it runs as root.
+The risk that remains is you approving something bad — which is why the approval
+card shows the payload verbatim (or attaches it, and then asks twice) under a
+warning that it runs as root.
 
 ### How is this different from `NOPASSWD` in sudoers?
 
@@ -314,10 +363,20 @@ anything — by construction, not by prompt.
 
 ### Can I approve from my phone?
 
-Two ways: a link button in Telegram that opens a TLS page with the payload and an
-Approve button, or inline Approve/Deny buttons when the daemon owns a dedicated
-bot. A root shell (`sudo rootgate approve <id>`) also works and is what the
-`console` channel uses.
+Yes, with no server of your own: the request arrives in Telegram with the
+payload and Approve/Deny buttons (`sudo rootgate setup` provisions it). A root
+shell (`sudo rootgate approve <id>`) works too, and is what the `console` channel
+uses. A browser page is optional (`extras/public-page/`).
+
+### What does the Telegram path expose?
+
+Telegram — not you — stores the approval message: the description, the payload
+text, and the decision, in both parties' chat history and in their backups. A
+payload that contains a token or an internal hostname therefore leaves the
+machine. Set `telegram_show_payload: 0` to keep the bytes local and approve from
+a root shell, or use the optional page on infrastructure you control. This is the
+price of having no server in the middle, and it is the one place where the page
+is the more private choice.
 
 ### What happens if the agent is prompt-injected?
 
@@ -333,10 +392,10 @@ Telegram, end to end; `console` on real hosts; `ntfy` is code-only so far. The
 
 ### Do I need a VPS?
 
-No. Telegram-only approvals need no page and no tunnel; LAN approval from a shell
-needs nothing at all; a private WireGuard/Tailscale path avoids public exposure.
-A VPS is only for "approve from anywhere", and even then it is a front door — the
-daemon never runs there. See `deploy/vps.md`.
+No. The default path — Telegram buttons — needs no page, no tunnel and no open
+port. A root shell needs nothing at all. A VPS is only for the optional browser
+page, and even then it is a front door: the daemon never runs there. See
+`extras/public-page/vps.md`.
 
 ### Does it work on macOS or the BSDs?
 
@@ -356,13 +415,14 @@ skill/SKILL.md           how an agent should request privilege
 tools/integrate-hermes.sh             MCP + skill wiring for a Hermes install
 tools/audit-privilege-paths.sh        find root-equivalent paths on a host
 tools/remove-container-escalation.sh  remove container-group escalation
-deploy/vps.md            VPS deployment runbook (start here)
-deploy/vps-provision.sh  VPS side: nginx, Let's Encrypt, ufw, optional ssh relay
-deploy/target-setup.sh   target side: key, ssh config, autossh units
-deploy/Caddyfile         Caddy alternative to nginx
-deploy/nginx-rootgate.conf  reference vhost for manual nginx
-test-rootgate.sh         unprivileged test suite
-assets/bitcoin-donation.svg  donation QR code (BIP21 URI)
+extras/public-page/vps.md            optional browser page: deployment runbook
+extras/public-page/vps-provision.sh  VPS side: nginx, cert, ufw, optional relay
+extras/public-page/target-setup.sh   target side: key, ssh config, autossh units
+extras/public-page/Caddyfile         Caddy alternative to nginx
+test-rootgate.sh         unprivileged test suite (protocol, state machine)
+test-0.4.sh              Telegram path against a local stub of the Bot API
+docs/rfc-001-telegram-first.md  why the VPS left the default path
+assets/bitcoin-donation.svg     donation QR code (BIP21 URI)
 ```
 
 ## Buy me some tokens!

@@ -56,9 +56,10 @@ rootgate wait <id> --timeout 300
 ## What the human sees
 
 The id, the requesting uid/pid/exe/cwd, your `--name`, the description, the
-sha256 of the payload, and the payload verbatim — then Approve/Deny. The
-approval link goes to their own channel (console, Telegram, ntfy), not back
-through you.
+sha256 of the payload, and the payload itself — then Approve/Deny. The card goes
+to their own channel (Telegram buttons by default, console, or ntfy), not back
+through you: you never see the approval token, the message, or the decision
+button. Long payloads are attached as `<id>.sh` and need two taps there.
 
 ## Failure modes
 
@@ -69,3 +70,7 @@ through you.
 | `request expired` | nobody approved in time | ask the user, then resubmit |
 | `refused` | the payload file changed after approval | do not retry; stage a new submission |
 | `denied` | the human said no | stop and ask what they want instead |
+
+If the socket is missing or the submission never arrives, the install is broken,
+not the request: say so and point at `sudo rootgate doctor` instead of trying
+config paths and secrets yourself — they are root-only on purpose.
