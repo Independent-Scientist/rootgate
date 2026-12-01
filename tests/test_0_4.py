@@ -316,6 +316,20 @@ class SetupTests(Base):
         self.assertEqual(kv["TELEGRAM_CHAT_ID"], "-1001")
         self.assertEqual(kv["TELEGRAM_USER_IDS"], "777")
 
+    def test_setup_preserves_other_config_keys(self):
+        # A writer that drops keys would silently widen socket_mode back to the
+        # 0666 default on a host that had tightened it.
+        self.write_cfg(socket_mode="0660", custom_key="keepme")
+        self.tg.updates = [{"update_id": 1, "message": {
+            "message_id": 1, "text": "/start",
+            "chat": {"id": CHAT, "type": "private"}, "from": {"id": CHAT}}}]
+        r = self.setup_cmd()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.cfg_path) as fh:
+            cfg = json.load(fh)
+        self.assertEqual(cfg["socket_mode"], "0660")
+        self.assertEqual(cfg["custom_key"], "keepme")
+
     def test_no_message_leaves_channel_unconfigured(self):
         r = self.setup_cmd(wait=5)
         self.assertNotEqual(r.returncode, 0)

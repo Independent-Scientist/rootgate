@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 DEFAULTS = {
     "socket": "/run/rootgate/rootgate.sock",
     "state": "/var/lib/rootgate",
@@ -1290,6 +1290,24 @@ def _wait_for_message(cfg, token, wait):
     return None
 
 
+def _await_daemon(cfg, timeout=20):
+    """Wait until the socket answers.
+
+    `systemctl restart` returns as soon as the unit is forked (Type=simple), so
+    an immediate connect races the daemon's own bind -- and the failure reads as
+    "cannot reach the daemon", which looks like a broken install rather than a
+    100 ms race.
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            call(cfg, {"op": "ping"}, timeout=2)
+            return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
 def _restart_unit(args):
     if args.no_systemd:
         print("  (--no-systemd: not restarting the unit)")
@@ -1417,6 +1435,11 @@ def _verify(cfg):
     """The claim worth making: an approved payload really ran as root."""
     print("\nVerifying: submitting `id -un` and waiting for your tap...")
     cfg = load_config()
+    if not _await_daemon(cfg):
+        print("the daemon did not answer within 20s; check:", file=sys.stderr)
+        print("  systemctl status rootgate.service", file=sys.stderr)
+        print("  sudo journalctl -u rootgate.service -n 30 --no-pager", file=sys.stderr)
+        return 1
     payload = b"#!/bin/bash\nid -un\n"
     resp = None
     for attempt in (1, 2):

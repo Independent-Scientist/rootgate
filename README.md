@@ -79,17 +79,16 @@ Honest labelling, because "it works" is not uniform across these:
 | approval page over TLS (nginx + reverse tunnel + cert) | tested end to end; a submitted command ran as root from a phone approval (now optional; `extras/public-page/`) |
 | `notify: console` | exercised on a real host — the prompt lands in the journal and `sudo rootgate approve` works |
 | `notify: ntfy` | **untested.** Same code path as telegram, never run against a live topic |
-| inline buttons, payload-in-card, two-tap for attachments, chat/user allowlist, 409 handling | **tested against a stubbed Bot API** (15 tests: card bytes and escaping, wrong chat, wrong user in a group, one-tap vs two-tap, withheld payload, conflict, setup state machine). Real-bot round trip: see below |
-| `rootgate setup` | state machine tested unprivileged (bad token, webhook set, no message, private chat, group chat); the end-to-end verify step needs a real bot |
+| inline buttons, payload-in-card, two-tap for attachments, chat/user allowlist, 409 handling | **tested against a stubbed Bot API** (17 checks: card bytes and escaping, wrong chat, wrong user in a group, one-tap vs two-tap, withheld payload, conflict, setup state machine) **and once live**: a card approved from a phone on a dedicated bot produced `decided_by telegram` and a log saying `root` |
+| `rootgate setup` | state machine tested unprivileged (bad token, webhook set, no message, private chat, group chat) and run for real on books: token, `/start`, chat id, config, restart, test card |
 | CLI, MCP server, hash pinning, single use, TTL, rate limits | 22 unprivileged tests, run on every change |
 | running on a second, unrelated host | tested: installed on a second machine and executed a root command after approval (`decided_by root`, log `root`) |
 | multi-user hosts (`socket_mode: 0660` + a group) | **untested.** The default `0666` socket is what has been used |
 
 So: Telegram is the supported channel. Everything else is either partially
-exercised or code-only — treat it as "probably fine", not as verified. The one
-claim not yet closed on a real bot is the 0.4.0 button round trip; `rootgate
-setup` is built to close it in one tap on first install, and says PASS only when
-the log says `root`.
+exercised or code-only — treat it as "probably fine", not as verified. The button
+round trip is now closed on a real, dedicated bot: one card, one tap, `root` in
+the log.
 
 ## Install
 
